@@ -1,10 +1,7 @@
 """ntalkbot package."""
 
 from .llm import OpenAIChatClient
+from .ntalk import AttachedSession, NTalkSession
 
-__all__ = ["OpenAIChatClient"]
-from ntalkbot.ntalk import NTalkSession, AttachedSession
-
-__all__ = ["NTalkSession", "AttachedSession"]
-__all__ = ["__version__"]
+__all__ = ["OpenAIChatClient", "AttachedSession", "NTalkSession", "__version__"]
 __version__ = "0.1.0"

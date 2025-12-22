@@ -12,6 +12,7 @@ class Config:
     system_prompt_file: str
     typing_speed_chars_per_sec: float
     flush_interval_seconds: float
+    initial_user_prompt: str | None = None
 
 
 DEFAULTS: dict[str, Any] = {}
@@ -52,11 +53,16 @@ def load_config(config_path: str | Path, cli_overrides: Mapping[str, Any] | None
     typing_speed_chars_per_sec = _require_number(merged, "typing_speed_chars_per_sec")
     flush_interval_seconds = _require_number(merged, "flush_interval_seconds")
 
+    initial_user_prompt = None
+    if "initial_user_prompt" in merged and merged["initial_user_prompt"] is not None:
+        initial_user_prompt = _require_str(merged, "initial_user_prompt")
+
     return Config(
         openai_api_key=openai_api_key,
         system_prompt_file=system_prompt_file,
         typing_speed_chars_per_sec=typing_speed_chars_per_sec,
         flush_interval_seconds=flush_interval_seconds,
+        initial_user_prompt=initial_user_prompt,
     )
 
 
