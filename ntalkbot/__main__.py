@@ -7,12 +7,14 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from ntalkbot.config import ConfigError, load_config
+from ntalkbot.llm import OpenAIChatClient
+from ntalkbot.ntalk import NTalkSession
+from ntalkbot.prompts import PromptError, load_initial_user_prompt, load_system_prompt
+from ntalkbot.runtime import RuntimeConfig, RuntimeLoop
+
 
 DEFAULT_CONFIG_PATH = Path("config.toml")
-
-
-def _read_text_file(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,15 +61,6 @@ def configure_logging(verbose: bool) -> None:
     )
 
 
-def resolve_system_prompt(
-    system_prompt: Optional[str],
-    system_prompt_file: Optional[Path],
-) -> Optional[str]:
-    if system_prompt_file is None:
-        return system_prompt
-    return _read_text_file(system_prompt_file).strip()
-
-
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -75,11 +68,55 @@ def main(argv: Optional[list[str]] = None) -> int:
     configure_logging(args.verbose)
     logger = logging.getLogger("ntalkbot")
 
-    system_prompt = resolve_system_prompt(args.system_prompt, args.system_prompt_file)
+    try:
+        config = load_config(
+            args.config,
+            cli_overrides={
+                "system_prompt_file": str(args.system_prompt_file) if args.system_prompt_file else None,
+                "initial_user_prompt": args.initial_user_prompt,
+            },
+        )
+    except ConfigError as exc:
+        logger.error("%s", exc)
+        return 2
+
+    system_prompt_path: str | None
+    if args.system_prompt_file is not None:
+        system_prompt_path = str(args.system_prompt_file)
+    elif args.system_prompt is None:
+        system_prompt_path = config.system_prompt_file
+    else:
+        system_prompt_path = None
+    try:
+        system_prompt = load_system_prompt(
+            system_prompt=args.system_prompt,
+            system_prompt_path=system_prompt_path,
+        )
+        initial_user_prompt = load_initial_user_prompt(
+            initial_prompt=args.initial_user_prompt,
+            fallback_prompt=config.initial_user_prompt,
+        )
+    except PromptError as exc:
+        logger.error("%s", exc)
+        return 2
 
     logger.debug("System prompt set: %s", bool(system_prompt))
-    logger.debug("Initial user prompt provided: %s", bool(args.initial_user_prompt))
+    logger.debug("Initial user prompt provided: %s", bool(initial_user_prompt))
     logger.debug("Config path: %s", args.config)
+
+    chat_client = OpenAIChatClient(
+        system_prompt=system_prompt,
+        initial_user_prompt=initial_user_prompt,
+        api_key=config.openai_api_key,
+    )
+    runtime_config = RuntimeConfig(
+        flush_interval_seconds=config.flush_interval_seconds,
+        typing_speed_chars_per_sec=config.typing_speed_chars_per_sec,
+    )
+
+    with NTalkSession() as session:
+        runtime = RuntimeLoop(session, chat_client.send_message, runtime_config)
+        runtime.run()
 
     return 0
 
