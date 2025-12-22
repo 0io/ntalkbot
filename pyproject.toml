@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ntalkbot"
+version = "0.1.0"
+description = "CLI scaffolding for ntalkbot"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+
+[project.scripts]
+ntalkbot = "ntalkbot.__main__:main"
