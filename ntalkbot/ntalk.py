@@ -52,6 +52,10 @@ class AttachedSession:
         self._writer.write(text)
         self._writer.flush()
 
+    def send_raw(self, text: str) -> None:
+        self._writer.write(text)
+        self._writer.flush()
+
     def receive_text(self, timeout: Optional[float] = None) -> Optional[ReceivedText]:
         try:
             return self._queue.get(timeout=timeout)
@@ -181,6 +185,14 @@ class NTalkSession:
             raise RuntimeError("Session not started")
         if not text.endswith("\n"):
             text = f"{text}\n"
+        os.write(self._master_fd, text.encode("utf-8"))
+
+    def send_raw(self, text: str) -> None:
+        if self._stub_mode:
+            self._queue.put(ReceivedText(text=f"stub: {text}", timestamp=time.time()))
+            return
+        if self._master_fd is None:
+            raise RuntimeError("Session not started")
         os.write(self._master_fd, text.encode("utf-8"))
 
     def receive_text(self, timeout: Optional[float] = None) -> Optional[ReceivedText]:
