@@ -4,122 +4,125 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import signal
+import sys
 from pathlib import Path
 from typing import Optional
 
-from ntalkbot.config import ConfigError, load_config
-from ntalkbot.llm import OpenAIChatClient
-from ntalkbot.ntalk import NTalkSession
+from ntalkbot import __version__
+from ntalkbot.bot import Bot
+from ntalkbot.client import TalkError, parse_peer
+from ntalkbot.config import Config, ConfigError, load_config
 from ntalkbot.prompts import PromptError, load_initial_user_prompt, load_system_prompt
-from ntalkbot.runtime import RuntimeConfig, RuntimeLoop
-
 
 DEFAULT_CONFIG_PATH = Path("config.toml")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="ntalkbot command-line interface")
-
-    system_prompt_group = parser.add_mutually_exclusive_group()
-    system_prompt_group.add_argument(
-        "--system-prompt",
-        dest="system_prompt",
-        help="System prompt string to seed the bot.",
+    parser = argparse.ArgumentParser(
+        prog="ntalkbot", description="An LLM chatbot you can talk(1) to."
     )
-    system_prompt_group.add_argument(
-        "--system-prompt-file",
-        dest="system_prompt_file",
-        type=Path,
-        help="Path to a file containing the system prompt.",
-    )
-
-    parser.add_argument(
-        "--initial-user-prompt",
-        dest="initial_user_prompt",
-        help="Initial user prompt to start the conversation.",
-    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "--config",
-        dest="config",
         type=Path,
-        default=DEFAULT_CONFIG_PATH,
-        help="Path to the config file (defaults to config.toml).",
+        help=f"TOML config file (default: ./{DEFAULT_CONFIG_PATH} if present)",
     )
+    prompt = parser.add_mutually_exclusive_group()
+    prompt.add_argument("--system-prompt", help="System prompt text.")
+    prompt.add_argument("--system-prompt-file", type=Path, help="File containing the system prompt.")
     parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging.",
+        "--initial-user-prompt",
+        help="Prompt sent to the LLM when a session opens, so the bot greets first.",
     )
+    parser.add_argument("--model", help="LLM model name (overrides config).")
+    parser.add_argument("--name", dest="bot_name", help="Login name the bot uses on the talk network.")
+    parser.add_argument("--port", dest="talk_port", type=int, help="Talk daemon UDP port (default 518).")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Debug logging.")
 
+    sub = parser.add_subparsers(dest="command", required=True)
+    call_p = sub.add_parser("call", help="Call a user, like `talk user@host`.")
+    call_p.add_argument("peer", help="user, user@host, host!user or host:user")
+    call_p.add_argument("tty", nargs="?", default="", help="The peer's tty, if they are logged in more than once.")
+
+    serve_p = sub.add_parser("serve", help="Run as the host's talk daemon and answer calls to the bot.")
+    serve_p.add_argument("--bind", dest="serve_bind", help="Address to bind (default 0.0.0.0).")
     return parser
 
 
 def configure_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
-        format="%(levelname)s %(name)s: %(message)s",
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _load(args: argparse.Namespace) -> tuple[Config, str, Optional[str]]:
+    overrides = {
+        "system_prompt_file": str(args.system_prompt_file) if args.system_prompt_file else None,
+        "initial_user_prompt": args.initial_user_prompt,
+        "model": args.model,
+        "bot_name": args.bot_name,
+        "talk_port": args.talk_port,
+        "serve_bind": getattr(args, "serve_bind", None),
+    }
+    config_path = args.config if args.config is not None else DEFAULT_CONFIG_PATH
+    config = load_config(config_path, overrides, required=args.config is not None)
+    if not (config.openai_api_key or os.getenv("OPENAI_API_KEY")):
+        raise ConfigError("No OpenAI API key: set openai_api_key in the config or export OPENAI_API_KEY")
+    system_prompt = load_system_prompt(
+        system_prompt=args.system_prompt, system_prompt_path=config.system_prompt_file
+    )
+    greeting = load_initial_user_prompt(initial_prompt=config.initial_user_prompt)
+    return config, system_prompt, greeting
 
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
     configure_logging(args.verbose)
     logger = logging.getLogger("ntalkbot")
 
     try:
-        config = load_config(
-            args.config,
-            cli_overrides={
-                "system_prompt_file": str(args.system_prompt_file) if args.system_prompt_file else None,
-                "initial_user_prompt": args.initial_user_prompt,
-            },
-        )
-    except ConfigError as exc:
+        config, system_prompt, greeting = _load(args)
+    except (ConfigError, PromptError) as exc:
         logger.error("%s", exc)
         return 2
 
-    system_prompt_path: str | None
-    if args.system_prompt_file is not None:
-        system_prompt_path = str(args.system_prompt_file)
-    elif args.system_prompt is None:
-        system_prompt_path = config.system_prompt_file
-    else:
-        system_prompt_path = None
+    bot = Bot(config=config, system_prompt=system_prompt, greeting_prompt=greeting)
+
+    if args.command == "call":
+        user, host = parse_peer(args.peer)
+        try:
+            bot.call(user, host, args.tty)
+        except TalkError as exc:
+            logger.error("%s", exc)
+            return 1
+        except KeyboardInterrupt:
+            return 130
+        return 0
+
+    server = bot.make_daemon()
     try:
-        system_prompt = load_system_prompt(
-            system_prompt=args.system_prompt,
-            system_prompt_path=system_prompt_path,
+        addr = server.bind(config.serve_bind, config.talk_port)
+    except PermissionError:
+        logger.error(
+            "cannot bind UDP port %d: needs root or CAP_NET_BIND_SERVICE (see contrib/ntalkbot.service)",
+            config.talk_port,
         )
-        initial_user_prompt = load_initial_user_prompt(
-            initial_prompt=args.initial_user_prompt,
-            fallback_prompt=config.initial_user_prompt,
-        )
-    except PromptError as exc:
-        logger.error("%s", exc)
-        return 2
+        return 1
+    except OSError as exc:
+        logger.error("cannot bind UDP %s:%d: %s (is in.ntalkd still enabled in inetd?)", config.serve_bind, config.talk_port, exc)
+        return 1
 
-    logger.debug("System prompt set: %s", bool(system_prompt))
-    logger.debug("Initial user prompt provided: %s", bool(initial_user_prompt))
-    logger.debug("Config path: %s", args.config)
-
-    chat_client = OpenAIChatClient(
-        system_prompt=system_prompt,
-        initial_user_prompt=initial_user_prompt,
-        api_key=config.openai_api_key,
-    )
-    runtime_config = RuntimeConfig(
-        flush_interval_seconds=config.flush_interval_seconds,
-        typing_speed_chars_per_sec=config.typing_speed_chars_per_sec,
-    )
-
-    with NTalkSession() as session:
-        runtime = RuntimeLoop(session, chat_client.send_message, runtime_config)
-        runtime.run()
-
+    signal.signal(signal.SIGTERM, lambda *_: server.stop())
+    logger.info("talk daemon listening on %s:%d; answering calls for %r", addr[0], addr[1], config.bot_name)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

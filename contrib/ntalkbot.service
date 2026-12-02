@@ -1,0 +1,42 @@
+# systemd unit for `ntalkbot serve`: the bot becomes the host's talk daemon.
+#
+# Before enabling, stop inetd from running in.ntalkd on the same port:
+#   sudo sed -i 's/^ntalk\b/#ntalk/; s/^talk\b/#talk/' /etc/inetd.conf
+#   sudo systemctl reload inetd     # (openbsd-inetd)
+#
+# Install:
+#   sudo install -d -m 0755 /etc/ntalkbot
+#   sudo install -m 0644 examples/config.toml examples/system.txt /etc/ntalkbot/
+#   echo 'OPENAI_API_KEY=sk-...' | sudo tee /etc/ntalkbot/env >/dev/null && sudo chmod 0600 /etc/ntalkbot/env
+#   sudo cp contrib/ntalkbot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ntalkbot
+#
+# Adjust ExecStart to wherever ntalkbot is installed (e.g. a venv).
+
+[Unit]
+Description=ntalkbot talk daemon (LLM chatbot over talk/ntalk)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/ntalkbot/env
+ExecStart=/opt/ntalkbot/.venv/bin/ntalkbot --config /etc/ntalkbot/config.toml serve
+Restart=on-failure
+RestartSec=5
+
+# Port 518 is privileged; grant only that capability.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
