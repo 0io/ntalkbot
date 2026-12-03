@@ -1,8 +1,10 @@
-"""Drives one talk session: collect what the peer types, reply via the LLM."""
+"""Drives one talk session: a character conversing with one player."""
 
 from __future__ import annotations
 
 import logging
+import queue
+import random
 import re
 import textwrap
 import threading
@@ -11,11 +13,16 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol
 
+from ntalkbot.character import Character
 from ntalkbot.connection import IncomingText
+from ntalkbot.transcript import Transcript
+from ntalkbot.typist import keystrokes
 
 logger = logging.getLogger(__name__)
 
-ERROR_REPLY = "[ntalkbot: sorry, I could not reach my brain just now - try again]"
+ERROR_REPLY = "...hang on, something's wrong with my terminal. Try again."
+
+_HANGUP_RE = re.compile(r"\[\s*hang\s*-?\s*up\s*\]", re.IGNORECASE)
 
 # Common typographic characters LLMs emit that have obvious ASCII forms.
 _ASCII_MAP = str.maketrans(
@@ -25,6 +32,10 @@ _ASCII_MAP = str.maketrans(
         " ": " ", "•": "*", "·": "*", "→": "->", "←": "<-",
     }
 )
+_MD_FENCE = re.compile(r"^\s*```.*$", re.MULTILINE)
+_MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
+_MD_EMPHASIS = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+_MD_CODE = re.compile(r"`([^`\n]+)`")
 
 
 class Connection(Protocol):
@@ -38,18 +49,22 @@ class Connection(Protocol):
 
     def send(self, text: str) -> bool: ...
 
-    def type_text(self, text: str, chars_per_sec: float) -> bool: ...
-
     def close(self) -> None: ...
+
+
+class Brain(Protocol):
+    def reply(self, user_text: Optional[str] = None) -> str: ...
+
+    def add_system(self, text: str) -> None: ...
+
+    def add_assistant(self, text: str) -> None: ...
 
 
 @dataclass
 class ConversationConfig:
     flush_interval_seconds: float = 1.5
     partial_line_timeout_seconds: float = 6.0
-    typing_speed_chars_per_sec: float = 25.0
     line_width: int = 72
-    idle_timeout_seconds: float = 600.0
     poll_interval_seconds: float = 0.1
 
 
@@ -57,12 +72,6 @@ def to_ascii(text: str) -> str:
     text = text.translate(_ASCII_MAP)
     text = unicodedata.normalize("NFKD", text)
     return text.encode("ascii", errors="ignore").decode("ascii")
-
-
-_MD_FENCE = re.compile(r"^\s*```.*$", re.MULTILINE)
-_MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
-_MD_EMPHASIS = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
-_MD_CODE = re.compile(r"`([^`\n]+)`")
 
 
 def strip_markdown(text: str) -> str:
@@ -84,70 +93,213 @@ def format_reply(text: str, width: int) -> str:
             continue
         indent = stripped[: len(stripped) - len(stripped.lstrip())]
         lines.extend(
-            textwrap.wrap(
-                stripped,
-                width=width,
-                subsequent_indent=indent,
-                break_long_words=True,
-                break_on_hyphens=False,
-            )
+            textwrap.wrap(stripped, width=width, subsequent_indent=indent, break_long_words=True, break_on_hyphens=False)
         )
     while lines and lines[-1] == "":
         lines.pop()
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def split_hangup(text: str) -> tuple[str, bool]:
+    """Remove any [HANGUP] marker; report whether there was one."""
+    cleaned, count = _HANGUP_RE.subn("", text)
+    return cleaned.strip(), count > 0
+
+
 class Conversation:
-    """Runs until the peer hangs up, the idle timeout passes, or ``stop()``."""
+    """One call between a character and a player.
+
+    Runs until the player hangs up, the character hangs up, a limit is
+    reached, or the game master ends it. The DM methods (``whisper``, ``say``,
+    ``hangup``) may be called from any thread.
+    """
 
     def __init__(
         self,
         connection: Connection,
-        reply: Callable[[str], str],
+        brain: Brain,
+        character: Character,
         config: ConversationConfig,
         *,
-        greeting_prompt: Optional[str] = None,
+        session_id: str,
+        direction: str,
+        peer_user: str,
+        peer_host: str,
+        transcript: Optional[Transcript] = None,
+        on_flag: Optional[Callable[["Conversation"], None]] = None,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        rng: Optional[random.Random] = None,
     ) -> None:
+        self.id = session_id
+        self.character = character
+        self.direction = direction
+        self.peer_user = peer_user
+        self.peer_host = peer_host
+        self.turns = 0
+        self.flag_revealed = False
         self._conn = connection
-        self._reply = reply
+        self._brain = brain
         self._config = config
-        self._greeting_prompt = greeting_prompt
+        self._transcript = transcript or Transcript(None, session_id)
+        self._on_flag = on_flag
         self._clock = clock
+        self._sleep = sleep
+        self._rng = rng or random.Random()
         self._incoming = IncomingText()
         self._incoming.set_edit_chars(connection.peer_edit_chars)
         self._lock = threading.Lock()
-        self._last_input = clock()
-        self._last_activity = clock()
+        self.started = clock()
+        self._last_input = self.started
+        self._last_activity = self.started
         self._stop = threading.Event()
+        self._commands: "queue.Queue[tuple[str, str, bool]]" = queue.Queue()
+        self._ending = False
+
+    @property
+    def peer(self) -> str:
+        return f"{self.peer_user}@{self.peer_host}"
+
+    # -- game-master controls (thread-safe) --------------------------------
+
+    def whisper(self, text: str, act: bool = False) -> None:
+        """Give the character a private instruction; with ``act`` it responds at once."""
+        self._commands.put(("whisper", text, act))
+
+    def say(self, text: str) -> None:
+        """Type ``text`` verbatim as the character."""
+        self._commands.put(("say", text, False))
+
+    def hangup(self, text: str = "") -> None:
+        """End the call, optionally typing a last line first."""
+        self._commands.put(("hangup", text, False))
 
     def stop(self) -> None:
         self._stop.set()
 
+    # -- main loop -------------------------------------------------------
+
     def run(self) -> None:
-        reader = threading.Thread(target=self._read_loop, name=f"talk-read-{self._conn.peer}", daemon=True)
+        reader = threading.Thread(target=self._read_loop, name=f"talk-read-{self.id}", daemon=True)
         reader.start()
+        limits = self.character.limits
         try:
-            if self._greeting_prompt:
-                self._respond(self._greeting_prompt)
-            while not self._stop.is_set() and not self._conn.closed:
+            opener = self.character.opener(self.direction)
+            if opener:
+                self._brain.add_system(f"[DM] {self._render(opener)}")
+                self._generate(None)
+            while not self._ending and not self._stop.is_set() and not self._conn.closed:
+                if self._handle_command():
+                    continue
                 prompt = self._take_ready_prompt()
                 if prompt:
-                    logger.info("%s> %s", self._conn.peer, prompt.replace("\n", " / "))
-                    self._respond(prompt)
+                    self.turns += 1
+                    logger.info("[%s] %s> %s", self.id, self.peer, prompt.replace("\n", " / "))
+                    self._transcript.event("player", text=prompt)
+                    if self.turns >= limits.max_turns:
+                        self._wrap_up("turn limit")
+                    self._generate(prompt)
+                    if self.turns >= limits.max_turns:
+                        self._end("turn limit")
                     continue
-                if self._clock() - self._last_activity >= self._config.idle_timeout_seconds:
-                    logger.info("hanging up on %s after %.0fs idle", self._conn.peer, self._config.idle_timeout_seconds)
-                    self._conn.type_text(
-                        "\n[ntalkbot: idle too long, hanging up. bye!]\n", self._config.typing_speed_chars_per_sec
-                    )
-                    break
-                time.sleep(self._config.poll_interval_seconds)
+                now = self._clock()
+                if now - self.started >= limits.max_minutes * 60:
+                    self._wrap_up("time limit")
+                    self._generate(None)
+                    self._end("time limit")
+                    continue
+                if now - self._last_activity >= limits.idle_seconds:
+                    self._speak(self.character.idle_goodbye)
+                    self._end("idle")
+                    continue
+                self._sleep(self._config.poll_interval_seconds)
         finally:
             self._stop.set()
             self._conn.close()
             reader.join(timeout=1.0)
-            logger.info("session with %s ended", self._conn.peer)
+            self._transcript.event("end", turns=self.turns, flag_revealed=self.flag_revealed)
+            logger.info("[%s] session with %s ended after %d turns", self.id, self.peer, self.turns)
+
+    def _end(self, reason: str) -> None:
+        logger.info("[%s] ending call with %s: %s", self.id, self.peer, reason)
+        self._transcript.event("hangup", by="character", reason=reason)
+        self._ending = True
+
+    def _wrap_up(self, reason: str) -> None:
+        self._brain.add_system(
+            "[DM] This call has gone on long enough. In this reply, wrap it up in character "
+            "in a line or two and end with [HANGUP]."
+        )
+        self._transcript.event("limit", reason=reason)
+
+    def _render(self, text: str) -> str:
+        from ntalkbot.character import render
+
+        return render(
+            text,
+            self.character.template_values(peer_user=self.peer_user, peer_host=self.peer_host, direction=self.direction),
+        )
+
+    def _handle_command(self) -> bool:
+        try:
+            kind, text, act = self._commands.get_nowait()
+        except queue.Empty:
+            return False
+        if kind == "whisper":
+            logger.info("[%s] DM whisper%s: %s", self.id, " (act)" if act else "", text)
+            self._transcript.event("dm_whisper", text=text, act=act)
+            self._brain.add_system(f"[DM] {text}")
+            if act:
+                self._generate(None)
+        elif kind == "say":
+            logger.info("[%s] DM says as %s: %s", self.id, self.character.name, text)
+            self._transcript.event("dm_say", text=text)
+            self._brain.add_assistant(text)
+            self._speak(text)
+        elif kind == "hangup":
+            if text:
+                self._transcript.event("dm_say", text=text)
+                self._brain.add_assistant(text)
+                self._speak(text)
+            logger.info("[%s] DM hung up on %s", self.id, self.peer)
+            self._transcript.event("hangup", by="dm")
+            self._ending = True
+        return True
+
+    def _generate(self, user_text: Optional[str]) -> None:
+        try:
+            answer = self._brain.reply(user_text)
+        except Exception as exc:  # noqa: BLE001 - one bad turn must not end the session
+            logger.error("[%s] LLM failed for %s: %s", self.id, self.peer, exc)
+            self._transcript.event("error", error=str(exc))
+            answer = ERROR_REPLY
+        text, hang_up = split_hangup(answer)
+        if text:
+            self._speak(text)
+        if hang_up:
+            self._end("character hung up")
+
+    def _speak(self, text: str) -> None:
+        formatted = format_reply(text, self._config.line_width)
+        if not formatted:
+            return
+        logger.info("[%s] %s< %s", self.id, self.peer, formatted.strip().replace("\n", " / "))
+        self._transcript.event("character", text=formatted.rstrip("\n"))
+        if not self.flag_revealed and self.character.leaks_flag(formatted):
+            self.flag_revealed = True
+            logger.warning("[%s] FLAG REVEALED by %s to %s", self.id, self.character.name, self.peer)
+            self._transcript.event("flag_revealed")
+            if self._on_flag:
+                self._on_flag(self)
+        style = self.character.typing
+        if style.think_seconds:
+            self._sleep(style.think_seconds * self._rng.uniform(0.5, 1.5))
+        for key, delay in keystrokes(formatted, style, self._rng):
+            if key and not self._conn.send(key):
+                break
+            if delay:
+                self._sleep(delay)
+        self._last_activity = self._clock()
 
     def _read_loop(self) -> None:
         while not self._stop.is_set():
@@ -166,15 +318,3 @@ class Conversation:
                 self._incoming.has_partial_line and idle >= self._config.partial_line_timeout_seconds
             )
             return self._incoming.take() if ready else ""
-
-    def _respond(self, prompt: str) -> None:
-        try:
-            answer = self._reply(prompt)
-        except Exception as exc:  # noqa: BLE001 - one bad turn must not end the session
-            logger.error("LLM failed for %s: %s", self._conn.peer, exc)
-            answer = ERROR_REPLY
-        text = format_reply(answer, self._config.line_width)
-        if text:
-            logger.info("%s< %s", self._conn.peer, text.strip().replace("\n", " / "))
-            self._conn.type_text(text, self._config.typing_speed_chars_per_sec)
-        self._last_activity = self._clock()

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ntalkbot"
-version = "0.2.0"
-description = "An LLM chatbot you can talk(1) to, speaking the BSD ntalk protocol natively"
+version = "0.3.0"
+description = "LLM-played characters you can talk(1) to, for CTF games; native BSD ntalk protocol"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}

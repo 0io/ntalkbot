@@ -86,6 +86,10 @@ class DaemonTableTests(unittest.TestCase):
     def test_announce_refused_when_busy(self):
         self.accept = False
         self.assertEqual(self.d.handle(msg(RequestType.ANNOUNCE, r_name="ntalkbot"), SENDER).answer, Answer.FAILED)
+        # A retransmission of the refused request is re-evaluated, not waved through.
+        self.accept = True
+        self.assertEqual(self.d.handle(msg(RequestType.ANNOUNCE, r_name="ntalkbot"), SENDER).answer, Answer.SUCCESS)
+        self.assertEqual(len(self.calls), 2)
 
     def test_announce_from_disallowed_network(self):
         sender = ("203.0.113.9", 1)

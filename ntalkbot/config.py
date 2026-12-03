@@ -46,9 +46,27 @@ class Config:
     serve_bind: str = "0.0.0.0"
     allow_from: tuple[str, ...] = field(default=DEFAULT_ALLOW_FROM)
     max_sessions: int = 4
+    player_cooldown_seconds: float = 20.0
+    # Characters (when unset, a single character is built from bot_name,
+    # system_prompt_file and initial_user_prompt)
+    characters_dir: Optional[str] = None
+    characters: tuple[str, ...] = ()
+    transcripts_dir: Optional[str] = None
+    # Game-master control socket for `ntalkbot ctl` (serve mode only)
+    control_socket: Optional[str] = None
+    control_group: Optional[str] = None
 
 
-_OPTIONAL_STR = {"openai_api_key", "system_prompt_file", "initial_user_prompt"}
+_OPTIONAL_STR = {
+    "openai_api_key",
+    "system_prompt_file",
+    "initial_user_prompt",
+    "characters_dir",
+    "transcripts_dir",
+    "control_socket",
+    "control_group",
+}
+_PATH_KEYS = {"system_prompt_file", "characters_dir", "transcripts_dir", "control_socket"}
 _STR = {"model", "base_url", "bot_name", "local_daemon_host", "serve_bind"}
 _POSITIVE_FLOAT = {
     "typing_speed_chars_per_sec",
@@ -57,6 +75,7 @@ _POSITIVE_FLOAT = {
     "idle_timeout_seconds",
     "call_timeout_seconds",
 }
+_NON_NEGATIVE_FLOAT = {"player_cooldown_seconds"}
 _POSITIVE_INT = {"max_history_messages", "line_width", "talk_port", "max_sessions"}
 KNOWN_KEYS = {f.name for f in fields(Config)}
 
@@ -93,9 +112,10 @@ def load_config(
     if unknown:
         raise ConfigError(f"Unknown config keys: {', '.join(sorted(unknown))}")
 
-    # Relative prompt paths in the file are relative to the file itself.
-    if isinstance(data.get("system_prompt_file"), str):
-        data["system_prompt_file"] = str(base_dir / os.path.expanduser(data["system_prompt_file"]))
+    # Relative paths in the file are relative to the file itself.
+    for key in _PATH_KEYS:
+        if isinstance(data.get(key), str):
+            data[key] = str(base_dir / os.path.expanduser(data[key]))
 
     if cli_overrides:
         data.update({k: v for k, v in cli_overrides.items() if v is not None})
@@ -110,8 +130,16 @@ def load_config(
             values[key] = _require_positive(key, value, float)
         elif key in _POSITIVE_INT:
             values[key] = _require_positive(key, value, int)
+        elif key in _NON_NEGATIVE_FLOAT:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ConfigError(f"{key} must be a number >= 0")
+            values[key] = float(value)
         elif key == "allow_from":
             values[key] = _require_networks(value)
+        elif key == "characters":
+            if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+                raise ConfigError("characters must be a list of character directory names")
+            values[key] = tuple(value)
 
     if "bot_name" in values and len(values["bot_name"]) > 11:
         raise ConfigError("bot_name must be at most 11 characters (talk protocol limit)")

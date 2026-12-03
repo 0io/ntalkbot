@@ -189,6 +189,9 @@ class TalkDaemon:
         call = IncomingCall(caller=msg.l_name, caller_ip=sender_ip, addr=(addr_ip, addr_port), callee=msg.r_name)
         if not self._accept_call(call):
             response.answer = Answer.FAILED
+            # Forget refused requests so a retry is judged afresh instead of
+            # being mistaken for a retransmission of an accepted one.
+            self._table.remove(entry)
 
     # -- UDP server -------------------------------------------------------
 

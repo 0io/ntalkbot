@@ -1,15 +1,9 @@
-"""Helpers for loading and validating prompt text."""
+"""Prompt loading for single-character mode (no characters_dir configured)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
-
-TRANSPORT_NOTE = (
-    "You are chatting live over the Unix talk(1) protocol with {peer}. "
-    "Their screen shows plain ASCII text only, about 72 columns wide: "
-    "no markdown, no emoji, no code fences. Keep replies short and conversational."
-)
 
 DEFAULT_SYSTEM_PROMPT = "You are ntalkbot, a friendly and witty assistant living on a Unix host."
 
@@ -31,7 +25,7 @@ def load_system_prompt(
     system_prompt: Optional[str] = None,
     system_prompt_path: Optional[str] = None,
 ) -> str:
-    """Return the system prompt: an explicit string wins, then a file, then the default."""
+    """Return the persona: an explicit string wins, then a file, then the default."""
     if system_prompt is not None:
         return _validate_non_empty("System prompt", system_prompt)
     if system_prompt_path:
@@ -43,13 +37,8 @@ def load_system_prompt(
     return DEFAULT_SYSTEM_PROMPT
 
 
-def session_system_prompt(base_prompt: str, peer: str) -> str:
-    """The base system prompt plus the per-session transport note."""
-    return f"{base_prompt}\n\n{TRANSPORT_NOTE.format(peer=peer)}"
-
-
 def load_initial_user_prompt(*, initial_prompt: Optional[str] = None) -> Optional[str]:
-    """Optional prompt sent to the LLM when a session opens, to produce a greeting."""
+    """Optional opener instruction used when a session opens, so the bot speaks first."""
     if initial_prompt is None:
         return None
     return _validate_non_empty("Initial user prompt", initial_prompt)

@@ -8,7 +8,6 @@ from ntalkbot.prompts import (
     PromptError,
     load_initial_user_prompt,
     load_system_prompt,
-    session_system_prompt,
 )
 
 
@@ -85,5 +84,21 @@ class PromptTests(unittest.TestCase):
         with self.assertRaises(PromptError):
             load_initial_user_prompt(initial_prompt="  ")
 
-    def test_session_prompt_mentions_peer(self):
-        self.assertIn("alice@host", session_system_prompt("base", "alice@host"))
+    def test_character_paths_resolved_relative_to_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text(
+                'characters_dir = "chars"\ntranscripts_dir = "/var/x"\ncontrol_socket = "run/c.sock"\n'
+                'characters = ["greybeard"]\nplayer_cooldown_seconds = 0\ncontrol_group = "adm"\n'
+            )
+            cfg = load_config(path)
+            self.assertEqual(cfg.characters_dir, str(Path(tmp) / "chars"))
+            self.assertEqual(cfg.transcripts_dir, "/var/x")
+            self.assertEqual(cfg.control_socket, str(Path(tmp) / "run/c.sock"))
+            self.assertEqual(cfg.characters, ("greybeard",))
+            self.assertEqual(cfg.player_cooldown_seconds, 0.0)
+            self.assertEqual(cfg.control_group, "adm")
+            for bad, msg in (("characters = \"x\"", "list"), ("player_cooldown_seconds = -1", ">= 0")):
+                path.write_text(bad)
+                with self.assertRaisesRegex(ConfigError, msg):
+                    load_config(path)

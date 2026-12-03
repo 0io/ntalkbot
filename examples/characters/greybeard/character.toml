@@ -1,0 +1,40 @@
+# Grumbold Frostbeard: senior sysadmin of Santa's Workshop.
+#
+# The repository is public: anything here (and in persona.md) can be read by
+# players. Copy this directory somewhere private, e.g. /etc/ntalkbot/characters/,
+# and tune the persona and reveal conditions there. Never commit a real flag.
+
+name = "greybeard"                  # talk login: players run `talk greybeard@host`
+display_name = "Grumbold Frostbeard, workshop sysadmin"
+persona_file = "persona.md"
+# model = "gpt-4o"                  # optional per-character override of the global model
+temperature = 0.9
+
+idle_goodbye = "Hmph. Gone quiet. Typical. I've got a mainframe to babysit. *click*"
+
+[openers]
+# Private instructions for the character's first line ({{placeholders}} allowed).
+incoming = """Someone just rang you on talk out of nowhere. Nobody uses talk except \
+elves who know what they're doing. Answer gruffly in one or two short lines and demand \
+to know who they are and how they got your talk name."""
+outgoing = """You spotted {{peer_user}} poking around the workshop network from \
+{{peer_host}} and rang them on talk. They just answered. Open with a gruff one- or \
+two-line demand to know who they are and what they think they're doing on your network."""
+
+[typing]
+chars_per_sec = 9        # old fingers, mechanical keyboard
+jitter = 0.45
+typo_rate = 0.04         # chance per word of a visible typo + backspace
+sentence_pause = 0.5
+think_seconds = 2.5      # grumbling to himself before he starts typing
+
+[limits]
+max_turns = 30           # player messages before he wraps up and hangs up
+max_minutes = 20
+idle_seconds = 180
+
+[secret]
+# Where the flag comes from, first match wins:
+flag_env = "GREYBEARD_FLAG"          # e.g. Environment= / EnvironmentFile= in the unit
+# flag_file = "/etc/ntalkbot/flags/greybeard"
+# flag = "CTF{only-for-local-testing}"

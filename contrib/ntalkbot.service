@@ -6,8 +6,12 @@
 #
 # Install (run from a checkout of this repository; paths are relative to it):
 #   sudo install -d -m 0755 /etc/ntalkbot
-#   sudo install -m 0644 examples/config.toml examples/system.txt /etc/ntalkbot/
-#   echo 'OPENAI_API_KEY=sk-...' | sudo tee /etc/ntalkbot/env >/dev/null && sudo chmod 0600 /etc/ntalkbot/env
+#   sudo install -m 0644 examples/config.toml /etc/ntalkbot/
+#   sudo cp -r examples/characters /etc/ntalkbot/       # then make them your own
+#   # Secrets live only in the root-only env file, one VAR=value per line:
+#   #   OPENAI_API_KEY=sk-...
+#   #   GREYBEARD_FLAG=CTF{...}
+#   sudo install -m 0600 /dev/null /etc/ntalkbot/env && sudoedit /etc/ntalkbot/env
 #
 #   # The venv must use the system Python and real file copies: ProtectHome=yes
 #   # hides anything that links into /home (e.g. uv-managed Pythons or caches).
@@ -22,7 +26,7 @@
 # Adjust ExecStart if ntalkbot is installed somewhere else.
 
 [Unit]
-Description=ntalkbot talk daemon (LLM chatbot over talk/ntalk)
+Description=ntalkbot talk daemon (LLM characters over talk/ntalk)
 After=network-online.target
 Wants=network-online.target
 
@@ -37,6 +41,13 @@ RestartSec=5
 # restarting cannot fix it, so stop and let `journalctl -u ntalkbot` explain.
 RestartPreventExitStatus=2
 
+# /var/lib/ntalkbot/transcripts holds call transcripts; /run/ntalkbot holds
+# the game-master control socket (`sudo ntalkbot ctl ...`).
+StateDirectory=ntalkbot
+StateDirectoryMode=0750
+RuntimeDirectory=ntalkbot
+RuntimeDirectoryMode=0755
+
 # Port 518 is privileged; grant only that capability.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -45,7 +56,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 

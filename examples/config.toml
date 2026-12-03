@@ -1,33 +1,51 @@
 # ntalkbot example configuration. Copy to ./config.toml (or pass --config).
 # Every key is optional; the values shown are the defaults unless noted.
+# Relative paths are resolved against this file's directory.
 
 # --- LLM ---------------------------------------------------------------
 # API key; if omitted, the OPENAI_API_KEY environment variable is used.
 # openai_api_key = "sk-..."
-model = "gpt-4o-mini"
+model = "gpt-4o-mini"                    # default model; characters may override
 base_url = "https://api.openai.com/v1"   # any OpenAI-compatible endpoint
-# Relative paths are resolved against this file's directory.
-system_prompt_file = "system.txt"        # default: a short built-in prompt
-# Sent to the LLM when a session opens so the bot speaks first (default: off).
-initial_user_prompt = "Someone just connected to you over talk. Greet them in one short line."
-max_history_messages = 40                # per session, oldest pairs dropped first
+max_history_messages = 40                # per call, oldest messages dropped first
+
+# --- Characters --------------------------------------------------------
+# A directory of character folders (character.toml + persona.md each).
+# Keep the real CTF characters somewhere private, e.g. /etc/ntalkbot/characters.
+characters_dir = "characters"
+# characters = ["greybeard"]             # load only these folders (default: all)
+
+# Single-character mode, used only when characters_dir is NOT set:
+# bot_name = "ntalkbot"
+# system_prompt_file = "system.txt"
+# initial_user_prompt = "Greet them in one short line."
+# typing_speed_chars_per_sec = 25.0
+# idle_timeout_seconds = 600.0
 
 # --- Pacing ------------------------------------------------------------
-typing_speed_chars_per_sec = 25.0
 flush_interval_seconds = 1.5             # idle time after Enter before replying
 partial_line_timeout_seconds = 6.0       # reply to an unfinished line after this long
 line_width = 72                          # wrap replies to fit a talk window
-idle_timeout_seconds = 600.0             # hang up after this long with no activity
 
 # --- Talk protocol -----------------------------------------------------
-bot_name = "ntalkbot"                    # max 11 chars; people run `talk ntalkbot@host`
 talk_port = 518
 local_daemon_host = "127.0.0.1"          # talkd used for our invitations in call mode
 call_timeout_seconds = 120.0             # stop ringing after this long
 
 # --- serve mode --------------------------------------------------------
 serve_bind = "0.0.0.0"
-# Only callers from these networks may talk to the bot (default: loopback,
+# Only callers from these networks may talk to characters (default: loopback,
 # RFC1918 private ranges and 100.64.0.0/10 for Tailscale/CGNAT).
 allow_from = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
-max_sessions = 4
+max_sessions = 4                         # concurrent calls, all characters together
+player_cooldown_seconds = 20.0           # a player must wait this long between calls
+
+# Call transcripts (JSON lines, one file per call). Under systemd with
+# StateDirectory=ntalkbot the default is /var/lib/ntalkbot/transcripts.
+# transcripts_dir = "/var/lib/ntalkbot/transcripts"
+
+# Game-master control socket for `ntalkbot ctl`. Under systemd with
+# RuntimeDirectory=ntalkbot the default is /run/ntalkbot/control.sock (0600:
+# use sudo). Set control_group to let a group use it without sudo.
+# control_socket = "/run/ntalkbot/control.sock"
+# control_group = "ntalkbot-dm"
