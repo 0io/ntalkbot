@@ -70,7 +70,13 @@ def _load(args: argparse.Namespace) -> tuple[Config, str, Optional[str]]:
     config_path = args.config if args.config is not None else DEFAULT_CONFIG_PATH
     config = load_config(config_path, overrides, required=args.config is not None)
     if not (config.openai_api_key or os.getenv("OPENAI_API_KEY")):
-        raise ConfigError("No OpenAI API key: set openai_api_key in the config or export OPENAI_API_KEY")
+        hint = "set openai_api_key in the config or export OPENAI_API_KEY"
+        if os.getenv("INVOCATION_ID"):  # running under systemd
+            hint = (
+                "the unit's EnvironmentFile (e.g. /etc/ntalkbot/env) must contain a line "
+                "OPENAI_API_KEY=sk-... (no quotes needed, no 'export'), or set openai_api_key in the config"
+            )
+        raise ConfigError(f"No OpenAI API key: {hint}")
     system_prompt = load_system_prompt(
         system_prompt=args.system_prompt, system_prompt_path=config.system_prompt_file
     )
