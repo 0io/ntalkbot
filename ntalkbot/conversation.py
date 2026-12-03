@@ -347,6 +347,9 @@ class Conversation:
                 with self._lock:
                     self._incoming.feed(data)
                     self._last_input = self._last_activity = self._clock()
+                    current = self._incoming.current_line
+                # For the game master's live view: the line being typed (edits applied).
+                self._transcript.live("typing", text=current)
 
     def _take_ready_prompt(self) -> str:
         with self._lock:

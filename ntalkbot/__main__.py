@@ -76,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_hu.add_argument("id")
     c_hu.add_argument("text", nargs="*", help="Optional last words, typed before hanging up.")
 
+    c_watch = ctl_sub.add_parser("watch", help="Watch calls live, including what players are typing.")
+    c_watch.add_argument("id", nargs="?", help="Call id or prefix (default: every call, including new ones).")
+    c_watch.add_argument("--no-typing", action="store_true", help="Don't show players' unfinished lines.")
+
     c_mem = ctl_sub.add_parser("memory", help="View, plant or clear what characters remember.")
     mem_sub = c_mem.add_subparsers(dest="memory_action", required=True)
     m_show = mem_sub.add_parser("show", help="Show a character's memories (optionally of one player).")
@@ -298,6 +302,23 @@ def _ctl(args: argparse.Namespace, config: Config) -> int:
             payload.update(player=args.player, shared=args.shared, all=args.all)
         else:
             payload.update(player=args.player, text=" ".join(args.text))
+    if cmd == "watch":
+        from ntalkbot.control import stream
+        from ntalkbot.watch import WatchView, run
+
+        payload["id"] = args.id
+        try:
+            if args.json:
+                for message in stream(path, payload):
+                    print(json.dumps(message), flush=True)
+                return 0
+            view = WatchView(show_id=args.id is None, show_typing=False if args.no_typing else None)
+            return run(stream(path, payload), view)
+        except KeyboardInterrupt:
+            return 0
+        except (ControlError, OSError) as exc:
+            print(f"ntalkbot ctl: {exc}", file=sys.stderr)
+            return 1
     try:
         response = request(path, payload)
     except ControlError as exc:

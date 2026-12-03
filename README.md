@@ -118,6 +118,14 @@ sudo ntalkbot ctl memory forget --all         # start the next event fresh
 
 Add `--as NAME` when serving more than one character.
 
+**Making new characters with Claude Code.** The repo ships a skill,
+[`.claude/skills/ntalkbot-character`](.claude/skills/ntalkbot-character/SKILL.md).
+In Claude Code, inside this repo, ask for a new character ("make a
+character: a paranoid reindeer who guards the sleigh's launch codes"). It
+asks for anything missing, writes the files to `~/ntalkbot-characters/<name>/`
+(outside the public repo), validates them, and gives you the install
+commands. Its reference files double as a guide to writing personas by hand.
+
 **Keep the real characters private.** This repository is public: a player who
 finds it can read the example persona and its reveal conditions. Put your
 real characters outside the repo (e.g. `/etc/ntalkbot/characters`) and keep
@@ -174,9 +182,32 @@ sudo ntalkbot ctl hangup 3f9a "and STAY off my network"
   character acts on it straight away, otherwise on its next reply.
 - `say` types your words verbatim as the character (they enter its memory).
 - `hangup` ends the call, optionally typing a last line first.
+- `watch` follows calls live (see below).
 - Call ids can be shortened to any unique prefix. `--json` prints raw
   responses, handy for scripts. Login watchers or honeypot hooks can trigger
   calls by running `ntalkbot ctl call ...` on the bot host.
+
+### Watching calls live
+
+```bash
+sudo ntalkbot ctl watch          # every call, including ones that start later
+sudo ntalkbot ctl watch 3f9a     # one call: what was said so far, then live
+```
+
+```
+19:02:11 3f9a1c call started: greybeard incoming alice@ctfbox
+19:02:14 3f9a1c greybeard< who in the blazes are you?   [typed then erased: you ninny]
+19:02:31 3f9a1c alice> just an intern, sir
+19:02:40 3f9a1c DM whisper (act now): ask about the cookies
+typing: alice: i didn't eat any cook_
+```
+
+On a terminal, the bottom line shows what each player is typing before they
+press Enter, including what they type and then delete. Flags revealed, DM
+actions, limits, hang-ups and memory updates all appear in the stream. Use
+`--no-typing` to hide unfinished lines, and `--json` for raw events to pipe
+into your own tools. Watching is read-only: steer the call from another
+terminal with `whisper`/`say`/`hangup`.
 
 `ntalkbot call --as greybeard -i "..." alice@ctfbox` also places a call
 directly from the command line, without `serve`, ending when the call does.
@@ -200,7 +231,7 @@ Relative paths are resolved against the config file's directory. Without
 ```
 ntalkbot [--config PATH] [--characters-dir DIR] [--model NAME] [--port N] [-v]
          {serve | call [--as NAME] [-i TEXT] PEER [TTY] | characters [--show NAME]
-          | ctl {list | characters | call | whisper | say | hangup | memory}}
+          | ctl {list | watch | characters | call | whisper | say | hangup | memory}}
 ```
 
 ## Troubleshooting
@@ -240,6 +271,7 @@ control socket on loopback with a fake LLM, and need no network or API key.
 | `memory.py` | long-term character memory per player (shared or per-player scope), DM view/forget/add |
 | `conversation.py` | one call: batching input, turns, DM commands, limits, hang-ups |
 | `bot.py` | session manager: incoming routing, outbound calls, cooldowns |
-| `control.py` | game-master Unix socket server and client |
+| `control.py` | game-master Unix socket server and client (incl. streaming `watch`) |
+| `watch.py` | renders `ctl watch`: live lines, typing status line |
 | `transcript.py` | per-call JSON-lines transcripts |
 | `llm.py` | OpenAI chat-completions client with history and retries |

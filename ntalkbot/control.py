@@ -15,6 +15,10 @@ responses carry ``ok`` plus either a result or ``error``.
         (or "shared": true for the shared notes, "all": true for everything)
     {"cmd": "memory", "action": "add", "character": "greybeard", "player": null,
      "text": "Santa warned you about intruders from the Easter Bunny's crew"}
+    {"cmd": "watch", "id": "a1b2c3"}   (id optional: omit to watch every call)
+        The connection stays open: a first response line (with "history" for a
+        single call), then one JSON event per line until the call closes (or
+        forever when watching all). "ping" events are sent when idle.
 """
 
 from __future__ import annotations
@@ -23,10 +27,11 @@ import grp
 import json
 import logging
 import os
+import queue
 import socket
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from ntalkbot.bot import Bot
 from ntalkbot.client import parse_peer
@@ -95,10 +100,15 @@ class ControlServer:
                         break
                     data += chunk
                 request = json.loads(data.decode("utf-8") or "{}")
+                if request.get("cmd") == "watch":
+                    self._watch(client, request)
+                    return
                 result = self.handle(request)
                 response = {"ok": True, **result}
             except (ControlError, KeyError, ValueError, RuntimeError) as exc:
-                response = {"ok": False, "error": str(exc).strip("'\"")}
+                # str(KeyError) adds quotes around the message; use the message itself.
+                message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+                response = {"ok": False, "error": str(message)}
             except Exception as exc:  # noqa: BLE001
                 logger.exception("control request failed")
                 response = {"ok": False, "error": f"internal error: {exc}"}
@@ -147,6 +157,35 @@ class ControlServer:
             return {"call": record.summary()}
         raise ControlError(f"unknown command {cmd!r}")
 
+    def _watch(self, client: socket.socket, request: dict[str, Any]) -> None:
+        """Stream live call events to the client until it disconnects."""
+        record = self.bot.get_call(request["id"]) if request.get("id") else None
+        events = self.bot.subscribe(record.id if record else None)
+        try:
+            hello: dict[str, Any] = {
+                "ok": True,
+                "watching": record.summary() if record else "all",
+                "calls": [r.summary() for r in self.bot.calls() if r.state in ("ringing", "live")],
+            }
+            if record is not None and record.conversation is not None:
+                hello["history"] = list(record.conversation.log)
+            _send(client, hello)
+            if record is not None and record.state in ("ended", "failed"):
+                _send(client, {"event": "closed", "id": record.id, "state": record.state})
+                return
+            while not self._stop.is_set():
+                try:
+                    event = events.get(timeout=15)
+                except queue.Empty:
+                    event = {"event": "ping"}
+                _send(client, event)
+                if record is not None and event.get("event") in ("closed", "failed"):
+                    return
+        except OSError:
+            return  # watcher went away
+        finally:
+            self.bot.unsubscribe(events)
+
     def _memory(self, request: dict[str, Any]) -> dict[str, Any]:
         store = self.bot.memory
         if store is None:
@@ -168,6 +207,10 @@ class ControlServer:
             logger.info("DM memory: %s", message)
             return {"message": message}
         raise ControlError(f"unknown memory action {action!r}")
+
+
+def _send(client: socket.socket, payload: dict[str, Any]) -> None:
+    client.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def _text(request: dict[str, Any], key: str) -> str:
@@ -198,3 +241,28 @@ def request(path: str | Path, payload: dict[str, Any], timeout: float = 10.0) ->
     if not data:
         raise ControlError("empty response from daemon")
     return json.loads(data.decode("utf-8"))
+
+
+def stream(path: str | Path, payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Send one request and yield every JSON line the daemon sends back (for watch)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(10)
+    try:
+        sock.connect(str(path))
+    except FileNotFoundError as exc:
+        raise ControlError(f"no control socket at {path}: is `ntalkbot serve` running with control_socket set?") from exc
+    except PermissionError as exc:
+        raise ControlError(f"permission denied on {path}: run with sudo or join control_group") from exc
+    with sock:
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        sock.settimeout(60)  # the daemon pings every 15s while idle
+        buffer = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return
+            buffer += chunk
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                if line.strip():
+                    yield json.loads(line.decode("utf-8"))

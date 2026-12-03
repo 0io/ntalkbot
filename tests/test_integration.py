@@ -12,7 +12,7 @@ from ntalkbot.character import Character, SessionLimits, TypingStyle
 from ntalkbot.client import TalkError, call
 from ntalkbot.config import Config
 from ntalkbot.connection import TalkConnection
-from ntalkbot.control import ControlServer, request
+from ntalkbot.control import ControlServer, request, stream
 from ntalkbot.daemon import TalkDaemon
 from ntalkbot.protocol import CtlMessage, RequestType
 
@@ -213,6 +213,51 @@ class CallAndControlTests(unittest.TestCase):
         transcripts = list((Path(self.tmp.name) / "transcripts").glob("*.jsonl"))
         self.assertEqual(len(transcripts), 1)
         self.assertIn('"dm_whisper"', transcripts[0].read_text())
+
+    def test_dm_watches_a_call_live(self):
+        everything = stream(self.socket_path, {"cmd": "watch"})
+        hello = next(everything)
+        self.assertEqual((hello["ok"], hello["watching"], hello["calls"]), (True, "all", []))
+        seen = []
+        collector = threading.Thread(target=lambda: seen.extend(everything), daemon=True)
+        collector.start()
+
+        call_id = self.ctl(cmd="call", peer="alice@127.0.0.1")["call"]["id"]
+        self.assertTrue(self.player_ready.wait(5))
+        conn = self.player_conn
+        read_until(conn, "None")
+
+        # The player types slowly, fixes a typo, then sends the line.
+        for chunk in ("hel", "p", "\x7f", "lo there"):
+            conn.send(chunk)
+            time.sleep(0.05)
+        conn.send("\n")
+        read_until(conn, "hello there")
+
+        # Attaching to one call mid-way gets the history first.
+        one = stream(self.socket_path, {"cmd": "watch", "id": call_id[:3]})
+        hello = next(one)
+        self.assertEqual(hello["watching"]["id"], call_id)
+        self.assertIn(["PLAYER", "hello there"], hello["history"])
+
+        self.ctl(cmd="hangup", id=call_id)
+        rest = list(one)  # ends by itself once the call closes
+        self.assertEqual(rest[-1]["event"], "closed")
+
+        deadline = time.monotonic() + 3
+        while not any(e["event"] == "closed" for e in seen) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        kinds = [e["event"] for e in seen]
+        for kind in ("start", "character", "typing", "player", "hangup", "end", "closed"):
+            self.assertIn(kind, kinds)
+        typed = [e["text"] for e in seen if e["event"] == "typing"]
+        self.assertIn("help", typed)
+        self.assertIn("hel", typed)  # the typo was seen being erased
+        self.assertTrue(all(e["id"] == call_id for e in seen))
+
+    def test_watch_unknown_call(self):
+        reply = next(stream(self.socket_path, {"cmd": "watch", "id": "zzz"}))
+        self.assertFalse(reply["ok"])
 
     def test_ctl_errors(self):
         bad = request(self.socket_path, {"cmd": "whisper", "id": "zzz", "text": "x"})

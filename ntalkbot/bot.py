@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import secrets
 import socket
 import threading
@@ -77,6 +78,8 @@ class Bot:
         self.memory = memory
         self._summarizer_factory = summarizer_factory
         self._calls: dict[str, CallRecord] = {}
+        self._watchers: list[tuple[Optional[str], "queue.Queue[dict[str, Any]]"]] = []
+        self._watchers_lock = threading.Lock()
         self._lock = threading.Lock()
 
     # -- helpers -----------------------------------------------------------
@@ -157,6 +160,32 @@ class Bot:
             line_width=c.line_width,
         )
 
+    # -- live watching (game master) ------------------------------------------
+
+    def subscribe(self, call_id: Optional[str] = None) -> "queue.Queue[dict[str, Any]]":
+        """Live events for one call (by full id) or for all calls (None)."""
+        q: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=2000)
+        with self._watchers_lock:
+            self._watchers.append((call_id, q))
+        return q
+
+    def unsubscribe(self, q: "queue.Queue[dict[str, Any]]") -> None:
+        with self._watchers_lock:
+            self._watchers = [(c, w) for c, w in self._watchers if w is not q]
+
+    def publish(self, record: "CallRecord", event: dict[str, Any]) -> None:
+        with self._watchers_lock:
+            watchers = list(self._watchers)
+        if not watchers:
+            return
+        event = {"id": record.id, "character": record.character, "peer": record.peer, **event}
+        for call_id, q in watchers:
+            if call_id is None or call_id == record.id:
+                try:
+                    q.put_nowait(event)
+                except queue.Full:  # a stuck watcher loses events; the call carries on
+                    pass
+
     def _register(self, record: CallRecord) -> None:
         with self._lock:
             self._calls[record.id] = record
@@ -212,6 +241,7 @@ class Bot:
         transcript = Transcript(
             self._transcripts_dir,
             record.id,
+            listener=lambda event: self.publish(record, event),
             character=character.name,
             peer=f"{peer_user}@{peer_host}",
             direction=record.direction,
@@ -236,6 +266,7 @@ class Bot:
             self._remember(character, conversation, transcript)
         finally:
             record.state = "ended"
+            self.publish(record, {"event": "closed"})
 
     # -- outbound calls ------------------------------------------------------
 
@@ -259,6 +290,7 @@ class Bot:
 
         def on_ring(count: int) -> None:
             logger.info("[%s] %s ringing %s@%s (%d)", record.id, character.name, user, host, count)
+            self.publish(record, {"event": "ringing", "count": count})
 
         try:
             connection = call(
@@ -275,6 +307,7 @@ class Bot:
             record.state = "failed"
             record.error = str(exc)
             logger.warning("[%s] call to %s failed: %s", record.id, record.peer, exc)
+            self.publish(record, {"event": "failed", "error": str(exc)})
             raise
         self.converse(record, connection, character, user, host)
         return record
@@ -359,6 +392,7 @@ class BotServer:
             record.state = "failed"
             record.error = str(exc)
             logger.error("[%s] session with %s failed: %s", record.id, incoming.label, exc)
+            self.bot.publish(record, {"event": "failed", "error": str(exc)})
         finally:
             with self._lock:
                 self._active_players.discard(key)
