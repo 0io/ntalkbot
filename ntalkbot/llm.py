@@ -76,6 +76,12 @@ class OpenAIChatClient:
         self._trim()
         return text
 
+    def complete_once(self, system: str, user: str, *, json_mode: bool = False) -> str:
+        """A standalone request that does not touch the conversation history."""
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        extra = {"response_format": {"type": "json_object"}} if json_mode else {}
+        return self._complete(messages, extra)
+
     def _messages(self) -> List[Message]:
         return [{"role": "system", "content": self.system_prompt}, *self.history]
 
@@ -87,12 +93,13 @@ class OpenAIChatClient:
             while self.history and self.history[0]["role"] == "assistant":
                 del self.history[0]
 
-    def _complete(self) -> str:
+    def _complete(self, messages: Optional[List[Message]] = None, extra: Optional[Dict[str, Any]] = None) -> str:
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload: Dict[str, Any] = {"model": self.model, "messages": self._messages()}
-        if self.temperature is not None:
+        payload: Dict[str, Any] = {"model": self.model, "messages": messages or self._messages()}
+        if self.temperature is not None and extra is None:
             payload["temperature"] = self.temperature
+        payload.update(extra or {})
 
         last_error = "unknown error"
         for attempt in range(1, self.max_retries + 1):

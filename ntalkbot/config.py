@@ -52,6 +52,9 @@ class Config:
     characters_dir: Optional[str] = None
     characters: tuple[str, ...] = ()
     transcripts_dir: Optional[str] = None
+    # Long-term character memory (kept until cleared with `ntalkbot ctl memory forget`)
+    memory_dir: Optional[str] = None
+    memory_scope: str = "shared"  # "shared" (cooperative) or "player" (competitive)
     # Game-master control socket for `ntalkbot ctl` (serve mode only)
     control_socket: Optional[str] = None
     control_group: Optional[str] = None
@@ -63,10 +66,11 @@ _OPTIONAL_STR = {
     "initial_user_prompt",
     "characters_dir",
     "transcripts_dir",
+    "memory_dir",
     "control_socket",
     "control_group",
 }
-_PATH_KEYS = {"system_prompt_file", "characters_dir", "transcripts_dir", "control_socket"}
+_PATH_KEYS = {"system_prompt_file", "characters_dir", "transcripts_dir", "memory_dir", "control_socket"}
 _STR = {"model", "base_url", "bot_name", "local_daemon_host", "serve_bind"}
 _POSITIVE_FLOAT = {
     "typing_speed_chars_per_sec",
@@ -136,6 +140,10 @@ def load_config(
             values[key] = float(value)
         elif key == "allow_from":
             values[key] = _require_networks(value)
+        elif key == "memory_scope":
+            if value not in ("shared", "player"):
+                raise ConfigError('memory_scope must be "shared" or "player"')
+            values[key] = value
         elif key == "characters":
             if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
                 raise ConfigError("characters must be a list of character directory names")

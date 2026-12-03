@@ -44,6 +44,18 @@ player_cooldown_seconds = 20.0           # a player must wait this long between 
 # StateDirectory=ntalkbot the default is /var/lib/ntalkbot/transcripts.
 # transcripts_dir = "/var/lib/ntalkbot/transcripts"
 
+# Long-term character memory: after each call the character writes notes about
+# the player, and reads them back on later calls. Kept until the game master
+# clears it with `ntalkbot ctl memory forget`. Under systemd with
+# StateDirectory=ntalkbot the default is /var/lib/ntalkbot/memory.
+# memory_dir = "/var/lib/ntalkbot/memory"
+#
+# "shared" (cooperative/team game): characters remember every player and what
+#   the group has tried, so a trick used once is known to them from then on.
+# "player" (competitive game): each player's memories are private to their own
+#   calls. A character's [memory] scope overrides this.
+memory_scope = "shared"
+
 # Game-master control socket for `ntalkbot ctl`. Under systemd with
 # RuntimeDirectory=ntalkbot the default is /run/ntalkbot/control.sock (0600:
 # use sudo). Set control_group to let a group use it without sudo.

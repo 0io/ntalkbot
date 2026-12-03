@@ -27,6 +27,13 @@ jitter = 0.45
 typo_rate = 0.04         # chance per word of a visible typo + backspace
 sentence_pause = 0.5
 think_seconds = 2.5      # grumbling to himself before he starts typing
+retractions = true       # may type something, think better of it, and erase it: [[...]]
+
+[memory]
+# Remembers players between calls until the DM clears it (`ntalkbot ctl memory forget`).
+# scope = "shared"       # default comes from memory_scope in config.toml
+max_player_notes = 8
+max_shared_notes = 15
 
 [limits]
 max_turns = 30           # player messages before he wraps up and hangs up

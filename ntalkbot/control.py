@@ -10,6 +10,11 @@ responses carry ``ok`` plus either a result or ``error``.
     {"cmd": "whisper", "id": "a1b2c3", "text": "...", "now": true}
     {"cmd": "say", "id": "a1b2c3", "text": "..."}
     {"cmd": "hangup", "id": "a1b2c3", "text": "optional last words"}
+    {"cmd": "memory", "action": "show", "character": "greybeard", "player": "alice"}
+    {"cmd": "memory", "action": "forget", "character": "greybeard", "player": "alice"}
+        (or "shared": true for the shared notes, "all": true for everything)
+    {"cmd": "memory", "action": "add", "character": "greybeard", "player": null,
+     "text": "Santa warned you about intruders from the Easter Bunny's crew"}
 """
 
 from __future__ import annotations
@@ -126,6 +131,8 @@ class ControlServer:
             )
             logger.info("[%s] DM placed call: %s -> %s (%s)", record.id, record.character, peer, record.instruction)
             return {"call": record.summary()}
+        if cmd == "memory":
+            return self._memory(request)
         if cmd in ("whisper", "say", "hangup"):
             record = bot.get_call(_text(request, "id"))
             conversation = record.conversation
@@ -139,6 +146,28 @@ class ControlServer:
                 conversation.hangup(request.get("text") or "")
             return {"call": record.summary()}
         raise ControlError(f"unknown command {cmd!r}")
+
+    def _memory(self, request: dict[str, Any]) -> dict[str, Any]:
+        store = self.bot.memory
+        if store is None:
+            raise ControlError("memory is not enabled (no memory_dir and no systemd StateDirectory)")
+        character = self.bot.character(request.get("character") or None)
+        player = request.get("player") or None
+        action = request.get("action")
+        if action == "show":
+            data = store.show(character.name, player)
+            return {"memory": data, "scope": self.bot.memory_scope(character)}
+        if action == "forget":
+            if player is None and not request.get("shared") and not request.get("all"):
+                raise ControlError("say what to forget: a player, shared, or all")
+            message = store.forget(character.name, player, shared=bool(request.get("shared")))
+            logger.info("DM memory: %s", message)
+            return {"message": message}
+        if action == "add":
+            message = store.add(character, _text(request, "text"), player)
+            logger.info("DM memory: %s", message)
+            return {"message": message}
+        raise ControlError(f"unknown memory action {action!r}")
 
 
 def _text(request: dict[str, Any], key: str) -> str:

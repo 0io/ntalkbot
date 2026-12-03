@@ -8,7 +8,7 @@ announce in the talk handshake.
 from __future__ import annotations
 
 import random
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from ntalkbot.character import TypingStyle
 
@@ -23,16 +23,43 @@ _NEIGHBOURS = {
 }
 
 
-def keystrokes(text: str, style: TypingStyle, rng: random.Random) -> Iterator[tuple[str, float]]:
+RETRACTION = "\x1e"  # placeholder in the text where a retraction is typed and erased
+
+
+def keystrokes(
+    text: str,
+    style: TypingStyle,
+    rng: random.Random,
+    retractions: Sequence[str] = (),
+    width: int = 72,
+) -> Iterator[tuple[str, float]]:
     """Yield ``(key, delay_after)`` pairs that type ``text``.
 
-    The keys, with each ERASE applied to the key before it, always spell
-    exactly ``text``.
+    Each RETRACTION placeholder in ``text`` is replaced by the next string in
+    ``retractions``: typed, hesitated over, and erased again. The keys, with
+    each ERASE applied to the key before it, always spell exactly ``text``
+    without the placeholders.
     """
     base = 1.0 / style.chars_per_sec
+    pending = list(retractions)
+    column = 0
     i = 0
     while i < len(text):
         char = text[i]
+        if char == RETRACTION:
+            words = pending.pop(0) if pending else ""
+            # talk cannot erase back across a line break, so stay on this line.
+            words = words[: max(0, width - column - 1)]
+            if words:
+                for key in words:
+                    yield key, _delay(base, style.jitter, rng)
+                yield "", base * rng.uniform(8, 16)  # the hesitation
+                for _ in words:
+                    yield ERASE, base * rng.uniform(0.6, 1.2)
+                yield "", base * rng.uniform(2, 5)
+            i += 1
+            continue
+        column = 0 if char == "\n" else column + 1
         word_start = char.isalpha() and (i == 0 or not text[i - 1].isalnum())
         if word_start and style.typo_rate and rng.random() < style.typo_rate:
             end = i
@@ -53,6 +80,7 @@ def keystrokes(text: str, style: TypingStyle, rng: random.Random) -> Iterator[tu
                     yield ERASE, base * rng.uniform(0.8, 1.5)
                 for key in word[slip:]:
                     yield key, _delay(base, style.jitter, rng)
+                column += len(word) - 1  # the first letter was counted above
                 i = end
                 continue
         pause = style.sentence_pause if char in ".!?" and (i + 1 == len(text) or text[i + 1] in " \n") else 0.0

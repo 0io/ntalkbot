@@ -16,6 +16,7 @@ from ntalkbot.bot import Bot
 from ntalkbot.character import Character, CharacterError, legacy_character, load_characters
 from ntalkbot.client import TalkError, parse_peer
 from ntalkbot.config import Config, ConfigError, load_config
+from ntalkbot.memory import MemoryStore
 from ntalkbot.prompts import PromptError, load_initial_user_prompt, load_system_prompt
 
 DEFAULT_CONFIG_PATH = Path("config.toml")
@@ -74,6 +75,22 @@ def build_parser() -> argparse.ArgumentParser:
     c_hu = ctl_sub.add_parser("hangup", help="End a live call.")
     c_hu.add_argument("id")
     c_hu.add_argument("text", nargs="*", help="Optional last words, typed before hanging up.")
+
+    c_mem = ctl_sub.add_parser("memory", help="View, plant or clear what characters remember.")
+    mem_sub = c_mem.add_subparsers(dest="memory_action", required=True)
+    m_show = mem_sub.add_parser("show", help="Show a character's memories (optionally of one player).")
+    m_show.add_argument("player", nargs="?")
+    m_show.add_argument("--as", dest="character")
+    m_forget = mem_sub.add_parser("forget", help="Clear memories: one player, the shared notes, or all.")
+    m_forget.add_argument("--as", dest="character")
+    which = m_forget.add_mutually_exclusive_group(required=True)
+    which.add_argument("player", nargs="?")
+    which.add_argument("--shared", action="store_true", help="Clear only the shared notes.")
+    which.add_argument("--all", action="store_true", help="Clear everything this character remembers.")
+    m_add = mem_sub.add_parser("add", help="Plant a memory (shared, or about one player).")
+    m_add.add_argument("--as", dest="character")
+    m_add.add_argument("--player", help="Who the note is about (default: a shared note).")
+    m_add.add_argument("text", nargs="+")
     return parser
 
 
@@ -132,6 +149,13 @@ def _transcripts_dir(config: Config) -> Optional[Path]:
     return Path(state.split(":")[0]) / "transcripts" if state else None
 
 
+def _memory_store(config: Config) -> Optional[MemoryStore]:
+    if config.memory_dir:
+        return MemoryStore(config.memory_dir)
+    state = os.getenv("STATE_DIRECTORY")  # systemd StateDirectory=
+    return MemoryStore(Path(state.split(":")[0]) / "memory") if state else None
+
+
 def _control_socket(config: Config) -> Optional[str]:
     if config.control_socket:
         return config.control_socket
@@ -164,7 +188,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "characters":
         return _characters(args, characters)
 
-    bot = Bot(config, characters, transcripts_dir=_transcripts_dir(config))
+    bot = Bot(config, characters, transcripts_dir=_transcripts_dir(config), memory=_memory_store(config))
 
     if args.command == "call":
         user, host = parse_peer(args.peer)
@@ -218,6 +242,10 @@ def _serve(bot: Bot, config: Config, logger: logging.Logger) -> int:
     signal.signal(signal.SIGTERM, shutdown)
     names = ", ".join(f"{c.name} ({c.display_name})" for c in bot.characters.values())
     logger.info("talk daemon listening on %s:%d; characters: %s", addr[0], addr[1], names)
+    if bot.memory is not None:
+        logger.info("character memory in %s (default scope: %s)", bot.memory.directory, config.memory_scope)
+    else:
+        logger.warning("character memory is off: set memory_dir (systemd's StateDirectory sets it automatically)")
     for c in bot.characters.values():
         if c.flag is None and c.persona.find("{{flag}}") >= 0:
             logger.warning("character %s uses {{flag}} but no flag is configured", c.name)
@@ -261,6 +289,15 @@ def _ctl(args: argparse.Namespace, config: Config) -> int:
         payload.update(id=args.id, text=" ".join(args.text))
         if cmd == "whisper":
             payload["now"] = args.now
+    elif cmd == "memory":
+        action = args.memory_action
+        payload.update(action=action, character=args.character)
+        if action == "show":
+            payload["player"] = args.player
+        elif action == "forget":
+            payload.update(player=args.player, shared=args.shared, all=args.all)
+        else:
+            payload.update(player=args.player, text=" ".join(args.text))
     try:
         response = request(path, payload)
     except ControlError as exc:
@@ -283,6 +320,11 @@ def _ctl(args: argparse.Namespace, config: Config) -> int:
                 f"{c['id']}  {c['state']:<7} {c['character']:<11} {c['direction']:<8} {c['peer']:<28} "
                 f"{c['turns']:>3} turns  {c['age_seconds']:>5}s{flag}{err}"
             )
+    elif cmd == "memory":
+        if "message" in response:
+            print(response["message"])
+        else:
+            _print_memory(response["memory"], response["scope"])
     elif cmd == "characters":
         for c in response["characters"]:
             print(f"{c['name']:<12} {c['display_name']}  [{'flag set' if c['flag_configured'] else 'no flag'}]")
@@ -290,6 +332,23 @@ def _ctl(args: argparse.Namespace, config: Config) -> int:
         c = response["call"]
         print(f"{c['id']}  {c['state']}  {c['character']} <-> {c['peer']}")
     return 0
+
+
+def _print_memory(memory: dict, scope: str) -> None:
+    name = memory.get("character", "?")
+    players = memory.get("players", {})
+    print(f"{name} (scope: {scope})")
+    if "shared" in memory:
+        print("  shared notes:" if memory["shared"] else "  shared notes: (none)")
+        for note in memory["shared"]:
+            print(f"    - {note}")
+    if not players:
+        print("  players: (none)")
+    for key, entry in sorted(players.items(), key=lambda kv: kv[1].get("last_seen", ""), reverse=True):
+        hosts = ", ".join(entry.get("hosts", [])) or "?"
+        print(f"  {key} ({entry.get('calls', 0)} calls; last {entry.get('last_seen', '?')}; from {hosts}):")
+        for note in entry.get("notes", []):
+            print(f"    - {note}")
 
 
 if __name__ == "__main__":

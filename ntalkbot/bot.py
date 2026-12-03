@@ -18,11 +18,13 @@ from ntalkbot.connection import TalkConnection
 from ntalkbot.conversation import Brain, Conversation, ConversationConfig
 from ntalkbot.daemon import IncomingCall, TalkDaemon
 from ntalkbot.llm import OpenAIChatClient
+from ntalkbot.memory import MemoryStore, Summarizer
 from ntalkbot.transcript import Transcript
 
 logger = logging.getLogger(__name__)
 
 BrainFactory = Callable[[Character, str], Brain]
+SummarizerFactory = Callable[[Character], Summarizer]
 
 
 @dataclass
@@ -63,6 +65,8 @@ class Bot:
         *,
         brain_factory: Optional[BrainFactory] = None,
         transcripts_dir: Optional[Path] = None,
+        memory: Optional[MemoryStore] = None,
+        summarizer_factory: Optional[SummarizerFactory] = None,
     ) -> None:
         if not characters:
             raise ValueError("at least one character is required")
@@ -70,6 +74,8 @@ class Bot:
         self.characters = characters
         self._brain_factory = brain_factory
         self._transcripts_dir = transcripts_dir
+        self.memory = memory
+        self._summarizer_factory = summarizer_factory
         self._calls: dict[str, CallRecord] = {}
         self._lock = threading.Lock()
 
@@ -96,6 +102,52 @@ class Bot:
             base_url=self.config.base_url,
             max_history_messages=self.config.max_history_messages,
         )
+
+    def memory_scope(self, character: Character) -> str:
+        return character.memory.scope or self.config.memory_scope
+
+    def _memory_enabled(self, character: Character) -> bool:
+        return self.memory is not None and character.memory.enabled
+
+    def _new_summarizer(self, character: Character) -> Summarizer:
+        if self._summarizer_factory is not None:
+            return self._summarizer_factory(character)
+        client = OpenAIChatClient(
+            system_prompt="memory",
+            model=character.model or self.config.model,
+            api_key=self.config.openai_api_key,
+            base_url=self.config.base_url,
+        )
+        return lambda system, user: client.complete_once(system, user, json_mode=True)
+
+    def _remember(self, character: Character, conversation: Conversation, transcript: Transcript) -> None:
+        """Rewrite the character's long-term notes after a call (never raises)."""
+        if not self._memory_enabled(character) or conversation.turns == 0:
+            return
+        assert self.memory is not None
+        try:
+            result = self.memory.update_after_call(
+                character,
+                conversation.peer_user,
+                conversation.peer_host,
+                self.memory_scope(character),
+                conversation.log,
+                self._new_summarizer(character),
+                max_player_notes=character.memory.max_player_notes,
+                max_shared_notes=character.memory.max_shared_notes,
+            )
+        except Exception as exc:  # noqa: BLE001 - memory is best effort
+            logger.error("[%s] could not update %s's memory: %s", conversation.id, character.name, exc)
+            transcript.event("error", error=f"memory update failed: {exc}")
+            return
+        logger.info(
+            "[%s] %s now remembers %s: %s",
+            conversation.id,
+            character.name,
+            result["player"],
+            " / ".join(result["player_notes"]),
+        )
+        transcript.event("memory_updated", **result)
 
     def conversation_config(self) -> ConversationConfig:
         c = self.config
@@ -138,8 +190,19 @@ class Bot:
         peer_user: str,
         peer_host: str,
     ) -> None:
+        memory_text = ""
+        if self._memory_enabled(character):
+            assert self.memory is not None
+            try:
+                memory_text = self.memory.prompt_section(character, peer_user, self.memory_scope(character))
+            except Exception as exc:  # noqa: BLE001 - a broken memory file must not block calls
+                logger.error("[%s] could not read %s's memory: %s", record.id, character.name, exc)
         system_prompt = character.system_prompt(
-            peer_user=peer_user, peer_host=peer_host, direction=record.direction, instruction=record.instruction
+            peer_user=peer_user,
+            peer_host=peer_host,
+            direction=record.direction,
+            instruction=record.instruction,
+            memory=memory_text,
         )
         try:
             brain = self._new_brain(character, system_prompt)
@@ -170,6 +233,7 @@ class Bot:
         logger.info("[%s] %s connected to %s (%s)", record.id, character.name, record.peer, record.direction)
         try:
             conversation.run()
+            self._remember(character, conversation, transcript)
         finally:
             record.state = "ended"
 

@@ -16,13 +16,14 @@ from typing import Callable, Optional, Protocol
 from ntalkbot.character import Character
 from ntalkbot.connection import IncomingText
 from ntalkbot.transcript import Transcript
-from ntalkbot.typist import keystrokes
+from ntalkbot.typist import RETRACTION, keystrokes
 
 logger = logging.getLogger(__name__)
 
 ERROR_REPLY = "...hang on, something's wrong with my terminal. Try again."
 
 _HANGUP_RE = re.compile(r"\[\s*hang\s*-?\s*up\s*\]", re.IGNORECASE)
+_RETRACT_RE = re.compile(r"\[\[(.*?)\]\]( ?)", re.DOTALL)
 
 # Common typographic characters LLMs emit that have obvious ASCII forms.
 _ASCII_MAP = str.maketrans(
@@ -100,6 +101,28 @@ def format_reply(text: str, width: int) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def extract_retractions(text: str, enabled: bool) -> tuple[str, list[str]]:
+    """Turn ``[[words]]`` into RETRACTION placeholders.
+
+    Returns the text with placeholders and the words to type-then-erase. When
+    retractions are disabled the bracketed words are simply dropped. A space
+    after the brackets is absorbed when one precedes them, so "you [[idiot]]
+    kid" ends up as "you kid".
+    """
+    found: list[str] = []
+
+    def replace(match: "re.Match[str]") -> str:
+        words = " ".join(to_ascii(match.group(1)).split())
+        preceded_by_space = match.start() == 0 or text[match.start() - 1] in " \n"
+        trailing = "" if preceded_by_space else match.group(2)
+        if not enabled or not words:
+            return trailing
+        found.append(words)
+        return RETRACTION + trailing
+
+    return _RETRACT_RE.sub(replace, text), found
+
+
 def split_hangup(text: str) -> tuple[str, bool]:
     """Remove any [HANGUP] marker; report whether there was one."""
     cleaned, count = _HANGUP_RE.subn("", text)
@@ -137,6 +160,8 @@ class Conversation:
         self.peer_user = peer_user
         self.peer_host = peer_host
         self.turns = 0
+        # (speaker, text) lines of this call, for the memory summary afterwards.
+        self.log: list[tuple[str, str]] = []
         self.flag_revealed = False
         self._conn = connection
         self._brain = brain
@@ -196,6 +221,7 @@ class Conversation:
                     self.turns += 1
                     logger.info("[%s] %s> %s", self.id, self.peer, prompt.replace("\n", " / "))
                     self._transcript.event("player", text=prompt)
+                    self.log.append(("PLAYER", prompt))
                     if self.turns >= limits.max_turns:
                         self._wrap_up("turn limit")
                     self._generate(prompt)
@@ -248,6 +274,7 @@ class Conversation:
         if kind == "whisper":
             logger.info("[%s] DM whisper%s: %s", self.id, " (act)" if act else "", text)
             self._transcript.event("dm_whisper", text=text, act=act)
+            self.log.append(("GAME MASTER (private note to you)", text))
             self._brain.add_system(f"[DM] {text}")
             if act:
                 self._generate(None)
@@ -255,12 +282,12 @@ class Conversation:
             logger.info("[%s] DM says as %s: %s", self.id, self.character.name, text)
             self._transcript.event("dm_say", text=text)
             self._brain.add_assistant(text)
-            self._speak(text)
+            self._speak(text, dm=True)
         elif kind == "hangup":
             if text:
                 self._transcript.event("dm_say", text=text)
                 self._brain.add_assistant(text)
-                self._speak(text)
+                self._speak(text, dm=True)
             logger.info("[%s] DM hung up on %s", self.id, self.peer)
             self._transcript.event("hangup", by="dm")
             self._ending = True
@@ -279,22 +306,32 @@ class Conversation:
         if hang_up:
             self._end("character hung up")
 
-    def _speak(self, text: str) -> None:
-        formatted = format_reply(text, self._config.line_width)
-        if not formatted:
+    def _speak(self, text: str, *, dm: bool = False) -> None:
+        # The game master may always use [[...]]; the LLM only when enabled.
+        marked, retracted = extract_retractions(text, enabled=dm or self.character.typing.retractions)
+        formatted = format_reply(marked, self._config.line_width)
+        visible = formatted.replace(RETRACTION, "")
+        if not visible.strip() and not retracted:
             return
-        logger.info("[%s] %s< %s", self.id, self.peer, formatted.strip().replace("\n", " / "))
-        self._transcript.event("character", text=formatted.rstrip("\n"))
-        if not self.flag_revealed and self.character.leaks_flag(formatted):
+        shown = visible.strip().replace("\n", " / ")
+        erased = f"  [typed then erased: {' | '.join(retracted)}]" if retracted else ""
+        logger.info("[%s] %s< %s%s", self.id, self.peer, shown, erased)
+        event: dict = {"text": visible.rstrip("\n")}
+        if retracted:
+            event["retracted"] = retracted
+        self._transcript.event("character", **event)
+        self.log.append(("YOU" if not dm else "YOU (typed by the game master)", f"{shown}{erased}"))
+        # The player saw erased words too, so they count as a leak.
+        if not self.flag_revealed and self.character.leaks_flag(visible + " " + " ".join(retracted)):
             self.flag_revealed = True
             logger.warning("[%s] FLAG REVEALED by %s to %s", self.id, self.character.name, self.peer)
             self._transcript.event("flag_revealed")
             if self._on_flag:
                 self._on_flag(self)
         style = self.character.typing
-        if style.think_seconds:
+        if style.think_seconds and not dm:
             self._sleep(style.think_seconds * self._rng.uniform(0.5, 1.5))
-        for key, delay in keystrokes(formatted, style, self._rng):
+        for key, delay in keystrokes(formatted, style, self._rng, retracted, self._config.line_width):
             if key and not self._conn.send(key):
                 break
             if delay:
