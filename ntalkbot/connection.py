@@ -79,6 +79,11 @@ class IncomingText:
     def has_partial_line(self) -> bool:
         return bool("".join(self._current).strip())
 
+    @property
+    def current_line(self) -> str:
+        """The unfinished line as the player currently sees it (edits applied)."""
+        return "".join(self._current)
+
     def take(self) -> str:
         """Return everything typed so far (including a partial line) and clear it."""
         parts = list(self._lines)
