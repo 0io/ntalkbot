@@ -1,82 +1,147 @@
+"""TOML configuration for ntalkbot."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Mapping
+import ipaddress
+import os
 import tomllib
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Mapping, Optional
 
-
-@dataclass(frozen=True)
-class Config:
-    openai_api_key: str
-    system_prompt_file: str
-    typing_speed_chars_per_sec: float
-    flush_interval_seconds: float
-    initial_user_prompt: str | None = None
-
-
-DEFAULTS: dict[str, Any] = {}
-REQUIRED_KEYS = {
-    "openai_api_key",
-    "system_prompt_file",
-    "typing_speed_chars_per_sec",
-    "flush_interval_seconds",
-}
+DEFAULT_ALLOW_FROM = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",  # CGNAT / Tailscale
+)
 
 
 class ConfigError(ValueError):
     pass
 
 
-def load_config(config_path: str | Path, cli_overrides: Mapping[str, Any] | None = None) -> Config:
-    config_file_path = Path(config_path)
-    if not config_file_path.exists():
-        raise ConfigError(f"Config file not found: {config_file_path}")
+@dataclass(frozen=True)
+class Config:
+    # LLM
+    openai_api_key: Optional[str] = None
+    model: str = "gpt-4o-mini"
+    base_url: str = "https://api.openai.com/v1"
+    system_prompt_file: Optional[str] = None
+    initial_user_prompt: Optional[str] = None
+    max_history_messages: int = 40
+    # Conversation pacing
+    typing_speed_chars_per_sec: float = 25.0
+    flush_interval_seconds: float = 1.5
+    partial_line_timeout_seconds: float = 6.0
+    line_width: int = 72
+    idle_timeout_seconds: float = 600.0
+    # Talk protocol
+    bot_name: str = "ntalkbot"
+    talk_port: int = 518
+    local_daemon_host: str = "127.0.0.1"
+    call_timeout_seconds: float = 120.0
+    # serve mode
+    serve_bind: str = "0.0.0.0"
+    allow_from: tuple[str, ...] = field(default=DEFAULT_ALLOW_FROM)
+    max_sessions: int = 4
 
-    with config_file_path.open("rb") as handle:
-        data = tomllib.load(handle)
 
-    if not isinstance(data, dict):
-        raise ConfigError("Config file must contain a TOML table at the top level.")
+_OPTIONAL_STR = {"openai_api_key", "system_prompt_file", "initial_user_prompt"}
+_STR = {"model", "base_url", "bot_name", "local_daemon_host", "serve_bind"}
+_POSITIVE_FLOAT = {
+    "typing_speed_chars_per_sec",
+    "flush_interval_seconds",
+    "partial_line_timeout_seconds",
+    "idle_timeout_seconds",
+    "call_timeout_seconds",
+}
+_POSITIVE_INT = {"max_history_messages", "line_width", "talk_port", "max_sessions"}
+KNOWN_KEYS = {f.name for f in fields(Config)}
 
-    merged: dict[str, Any] = {**DEFAULTS, **data}
+
+def load_config(
+    config_path: str | Path | None,
+    cli_overrides: Mapping[str, Any] | None = None,
+    *,
+    required: bool = False,
+) -> Config:
+    """Load ``config_path`` (if it exists) and apply non-None CLI overrides.
+
+    A missing file is an error only when ``required`` is set, i.e. the user
+    named it explicitly.
+    """
+    data: dict[str, Any] = {}
+    if config_path is not None:
+        path = Path(config_path)
+        if path.exists():
+            try:
+                with path.open("rb") as handle:
+                    data = tomllib.load(handle)
+            except tomllib.TOMLDecodeError as exc:
+                raise ConfigError(f"Invalid TOML in {path}: {exc}") from exc
+            base_dir = path.parent
+        elif required:
+            raise ConfigError(f"Config file not found: {path}")
+        else:
+            base_dir = Path.cwd()
+    else:
+        base_dir = Path.cwd()
+
+    unknown = set(data) - KNOWN_KEYS
+    if unknown:
+        raise ConfigError(f"Unknown config keys: {', '.join(sorted(unknown))}")
+
+    # Relative prompt paths in the file are relative to the file itself.
+    if isinstance(data.get("system_prompt_file"), str):
+        data["system_prompt_file"] = str(base_dir / os.path.expanduser(data["system_prompt_file"]))
+
     if cli_overrides:
-        merged.update({key: value for key, value in cli_overrides.items() if value is not None})
+        data.update({k: v for k, v in cli_overrides.items() if v is not None})
 
-    missing = REQUIRED_KEYS - merged.keys()
-    if missing:
-        missing_list = ", ".join(sorted(missing))
-        raise ConfigError(f"Missing required config values: {missing_list}")
+    values: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in _OPTIONAL_STR:
+            values[key] = _require_str(key, value)
+        elif key in _STR:
+            values[key] = _require_str(key, value)
+        elif key in _POSITIVE_FLOAT:
+            values[key] = _require_positive(key, value, float)
+        elif key in _POSITIVE_INT:
+            values[key] = _require_positive(key, value, int)
+        elif key == "allow_from":
+            values[key] = _require_networks(value)
 
-    openai_api_key = _require_str(merged, "openai_api_key")
-    system_prompt_file = _require_str(merged, "system_prompt_file")
-    typing_speed_chars_per_sec = _require_number(merged, "typing_speed_chars_per_sec")
-    flush_interval_seconds = _require_number(merged, "flush_interval_seconds")
-
-    initial_user_prompt = None
-    if "initial_user_prompt" in merged and merged["initial_user_prompt"] is not None:
-        initial_user_prompt = _require_str(merged, "initial_user_prompt")
-
-    return Config(
-        openai_api_key=openai_api_key,
-        system_prompt_file=system_prompt_file,
-        typing_speed_chars_per_sec=typing_speed_chars_per_sec,
-        flush_interval_seconds=flush_interval_seconds,
-        initial_user_prompt=initial_user_prompt,
-    )
+    if "bot_name" in values and len(values["bot_name"]) > 11:
+        raise ConfigError("bot_name must be at most 11 characters (talk protocol limit)")
+    if "talk_port" in values and values["talk_port"] > 65535:
+        raise ConfigError("talk_port must be a valid port number")
+    return Config(**values)
 
 
-def _require_str(values: Mapping[str, Any], key: str) -> str:
-    value = values.get(key)
+def _require_str(key: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{key} must be a non-empty string")
     return value
 
 
-def _require_number(values: Mapping[str, Any], key: str) -> float:
-    value = values.get(key)
-    if not isinstance(value, (int, float)):
+def _require_positive(key: str, value: Any, kind: type) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{key} must be a number")
+    if kind is int and not float(value).is_integer():
+        raise ConfigError(f"{key} must be a whole number")
     if value <= 0:
         raise ConfigError(f"{key} must be greater than zero")
-    return float(value)
+    return kind(value)
+
+
+def _require_networks(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError("allow_from must be a list of CIDR strings")
+    for net in value:
+        try:
+            ipaddress.ip_network(net, strict=False)
+        except ValueError as exc:
+            raise ConfigError(f"allow_from: invalid network {net!r}") from exc
+    return tuple(value)

@@ -1,7 +1,5 @@
-"""ntalkbot package."""
+"""ntalkbot: an LLM chatbot that speaks the BSD ntalk protocol."""
 
-from .llm import OpenAIChatClient
-from .ntalk import AttachedSession, NTalkSession
+__version__ = "0.2.0"
 
-__all__ = ["OpenAIChatClient", "AttachedSession", "NTalkSession", "__version__"]
-__version__ = "0.1.0"
+__all__ = ["__version__"]

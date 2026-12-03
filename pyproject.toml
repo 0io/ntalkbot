@@ -4,11 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ntalkbot"
-version = "0.1.0"
-description = "CLI scaffolding for ntalkbot"
+version = "0.2.0"
+description = "An LLM chatbot you can talk(1) to, speaking the BSD ntalk protocol natively"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = {file = "LICENSE"}
+dependencies = ["requests>=2.28"]
 
 [project.scripts]
 ntalkbot = "ntalkbot.__main__:main"
+
+[tool.setuptools]
+packages = ["ntalkbot"]
