@@ -4,14 +4,22 @@
 #   sudo sed -i 's/^ntalk\b/#ntalk/; s/^talk\b/#talk/' /etc/inetd.conf
 #   sudo systemctl reload inetd     # (openbsd-inetd)
 #
-# Install:
+# Install (run from a checkout of this repository; paths are relative to it):
 #   sudo install -d -m 0755 /etc/ntalkbot
 #   sudo install -m 0644 examples/config.toml examples/system.txt /etc/ntalkbot/
 #   echo 'OPENAI_API_KEY=sk-...' | sudo tee /etc/ntalkbot/env >/dev/null && sudo chmod 0600 /etc/ntalkbot/env
+#
+#   # The venv must use the system Python and real file copies: ProtectHome=yes
+#   # hides anything that links into /home (e.g. uv-managed Pythons or caches).
+#   sudo install -d -o "$USER" /opt/ntalkbot
+#   uv venv --python /usr/bin/python3 /opt/ntalkbot/.venv
+#   uv pip install --link-mode=copy --python /opt/ntalkbot/.venv/bin/python .
+#   #   (without uv: python3 -m venv /opt/ntalkbot/.venv && /opt/ntalkbot/.venv/bin/pip install .)
+#
 #   sudo cp contrib/ntalkbot.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now ntalkbot
 #
-# Adjust ExecStart to wherever ntalkbot is installed (e.g. a venv).
+# Adjust ExecStart if ntalkbot is installed somewhere else.
 
 [Unit]
 Description=ntalkbot talk daemon (LLM chatbot over talk/ntalk)
